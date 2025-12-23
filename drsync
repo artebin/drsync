@@ -1,0 +1,443 @@
+#!/usr/bin/env bash
+
+function print_info(){
+	if [[ $# -eq 0 ]]; then return; fi
+	printf "[INFO] ${1}\n" "${@:2}"
+}
+function print_debug(){
+	if [[ $# -eq 0 ]]; then return; fi
+	printf "[DEBUG] ${1}\n" "${@:2}"
+}
+function print_error(){
+	if [[ $# -eq 0 ]]; then return; fi
+	printf "[ERROR] ${1}\n" "${@:2}" 2>&1
+}
+function yes_no_dialog(){
+	DIALOG_TEXT="${1}"
+	while true; do
+		read -p "${DIALOG_TEXT} [y/n] " USER_ANSWER
+		case "${USER_ANSWER}" in
+			[Yy]* )
+				printf "yes"
+				break
+				;;
+			[Nn]* )
+				printf "no"
+				break
+				;;
+			* )
+				printf "Please answer yes or no\n\n" > /dev/stderr
+				;;
+		esac
+	done
+}
+SYMBOL_ANGLE_BRACKET_POINTING_RIGHT=$(echo $'\U2771')
+
+function print_usage(){
+	cat << EOF
+Usage: $(basename ${BASH_SOURCE}) [-he] [-l BACKUP_NAME] [-a BACKUP_NAME] [-b BACKUP_NAME]
+       $(basename ${BASH_SOURCE}) SOURCE_DIRECTORY TARGET_DIRECTORY [LOG_FILE]
+
+Options:
+  -h	Help
+  -e	Edit configuration file
+  -l	List backups
+  -a	Add a backup
+  -b	Run a backup
+EOF
+}
+
+# Check `jq` is available
+if ! command -v jq >/dev/null 2>&1; then
+	print_error 'Cannot find `jq`. Please install it.'
+	exit 1
+fi
+
+# Check `jsonschema` is available
+if ! command -v jsonschema >/dev/null 2>&1; then
+	print_error 'Cannot find `jsonschema`. Please install it.'
+	exit 1
+fi
+
+DRSYNC_CONFIGURATION_SCHEMA_FILE="${HOME}/.config/drsync.schema.json"
+DRSYNC_CONFIGURATION_FILE="${HOME}/.config/drsync.json"
+DRSYNC_BASH_COMPLETION_FILE="${HOME}/.bash_completion.d/drsync.bash_completion"
+
+function write_json_schema(){
+	if [[ "${1}" == true ]] || [[ ! -f "${DRSYNC_CONFIGURATION_SCHEMA_FILE}" ]]; then
+		# JSON schema generated with <https://transform.tools/json-to-json-schema>
+		cat << "EOF" > "${DRSYNC_CONFIGURATION_SCHEMA_FILE}"
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "properties": {
+    "timestamp": {
+      "type": "string"
+    },
+    "backups": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "log_file": {
+            "type": "string"
+          },
+          "source_directory": {
+            "type": "string"
+          },
+          "target_directory": {
+            "type": "string"
+          },
+          "last_run_timestamp": {
+            "type": "string"
+          },
+          "last_run_duration": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "log_file",
+          "source_directory",
+          "target_directory",
+          "last_run_timestamp",
+          "last_run_duration"
+        ]
+      }
+    }
+  },
+  "required": [
+    "timestamp",
+    "backups"
+  ]
+}
+EOF
+	fi
+}
+
+function write_bash_completion(){
+	# Write `.bash_completion` if missing in the user home
+	if [[ ! -f "${HOME}/.bash_completion" ]]; then
+		cat << "EOF" > "${HOME}/.bash_completion"
+#!/usr/bin/env bash
+if [[ -d "${HOME}/.bash_completion.d" ]]; then
+	for FILE in "${HOME}/.bash_completion.d"/*.bash_completion; do
+		. "${FILE}"
+	done
+fi
+EOF
+	fi
+	if [[ "${1}" == "true" ]] || [[ ! -f "${DRSYNC_BASH_COMPLETION_FILE}" ]]; then
+		mkdir -p "${HOME}/.bash_completion.d"
+		cat << "EOF" > "${DRSYNC_BASH_COMPLETION_FILE}"
+# COMP_WORDS: array containing all individual words in the line.
+# COMP_CWORD: index of the word containing the cursor position.
+# COMP_LINE: the whole line.
+# COMP_POINT: index of the cursor position in the line.
+_drsync(){
+	if [[ "${#COMP_WORDS[@]}" -ge 1 ]]; then 
+		DRSYNC_COMPLETION=""
+		if [[ "${COMP_WORDS[1]}" == -* ]] && [[ "${#COMP_WORDS[@]}" -eq 3 ]]; then
+			DRSYNC_OPTION="${COMP_WORDS[1]}"
+			if [[ "${DRSYNC_OPTION}" == "-l" ]] || [[ "${DRSYNC_OPTION}" == "-b" ]]; then
+				DRSYNC_COMPLETION="$( drsync -l )"
+				if [[ "${?}" -ne 0 ]]; then
+					DRSYNC_COMPLETION=""
+				fi
+			fi
+			COMPREPLY=( $( compgen -W "${DRSYNC_COMPLETION}" -- ${COMP_WORDS[COMP_CWORD]} ) )
+		else
+			# Complete file names
+			COMPREPLY=( $( compgen -f --  ${COMP_WORDS[COMP_CWORD]} ) )
+		fi
+	fi
+	return 0
+}
+complete -o nospace -F _drsync drsync
+EOF
+	fi
+}
+
+function validate_configuration_file(){
+	jsonschema -i "${DRSYNC_CONFIGURATION_FILE}" "${DRSYNC_CONFIGURATION_SCHEMA_FILE}"
+	if [[ "${?}" -ne 0 ]]; then
+		print_error "Configuration file is not well formed"
+		print_error "%s" "${DRSYNC_CONFIGURATION_FILE}"
+		exit 1
+	fi
+}
+
+function edit_configuration_file(){
+	xdg-open "${DRSYNC_CONFIGURATION_FILE}"
+}
+
+function list_backups(){
+	validate_configuration_file
+	DRSYNC_CONFIGURATION_DATA="$( cat "${DRSYNC_CONFIGURATION_FILE}" )"
+	BACKUP_NAMES="$( jq -r ".backups[] | .name" "${DRSYNC_CONFIGURATION_FILE}" )"
+	echo "${BACKUP_NAMES}"
+}
+
+function retrieve_backup(){
+	if [[ -z "${BACKUP_NAME}" ]]; then
+		print_error "BACKUP_NAME should not be empty"
+		exit 1
+	fi
+	validate_configuration_file
+	BACKUP_PARAMETERS="$( jq -r ".backups[] | select(.name==\"${BACKUP_NAME}\")" "${DRSYNC_CONFIGURATION_FILE}" )"
+	if [[ -z "${BACKUP_PARAMETERS}" ]]; then
+		print_error "Cannot find backup [%s] in configuration file" "${BACKUP_NAME}"
+		exit 1
+	fi
+	BACKUP_LOG_FILE="$( jq -r ".backups[] | select(.name==\"${BACKUP_NAME}\") | .log_file" "${DRSYNC_CONFIGURATION_FILE}" )"
+	BACKUP_SOURCE_DIRECTORY="$( jq -r ".backups[] | select(.name==\"${BACKUP_NAME}\") | .source_directory" "${DRSYNC_CONFIGURATION_FILE}" )"
+	BACKUP_TARGET_DIRECTORY="$( jq -r ".backups[] | select(.name==\"${BACKUP_NAME}\") | .target_directory" "${DRSYNC_CONFIGURATION_FILE}" )"
+	BACKUP_LAST_RUN_TIMESTAMP="$( jq -r ".backups[] | select(.name==\"${BACKUP_NAME}\") | .last_run_timestamp" "${DRSYNC_CONFIGURATION_FILE}" )"
+	BACKUP_LAST_RUN_DURATION="$( jq -r ".backups[] | select(.name==\"${BACKUP_NAME}\") | .last_run_duration" "${DRSYNC_CONFIGURATION_FILE}" )"
+}
+
+function add_backup(){
+	if [[ -z "${BACKUP_NAME}" ]]; then
+		print_error "BACKUP_NAME should not be empty"
+		exit 1
+	fi
+	validate_configuration_file
+	BACKUP_PARAMETERS="$( jq ".backups[] | select(.name==\"${BACKUP_NAME}\")" "${DRSYNC_CONFIGURATION_FILE}" )"
+	if [[ ! -z "${BACKUP_PARAMETERS}" ]]; then
+		print_error "Backup [%s] already exists" "${BACKUP_NAME}"
+		return
+	fi
+	TIMESTAMP="$( date +"%Y-%m-%dT%H:%M:%SZ%z" )"
+	DRSYNC_CONFIGURATION_DATA="$( cat "${DRSYNC_CONFIGURATION_FILE}" )"
+	echo "${DRSYNC_CONFIGURATION_DATA}" \
+	| jq ".\"timestamp\" = \"${TIMESTAMP}\"" \
+	| jq ".backups[.backups|length] |= . + {
+		\"name\": \"${BACKUP_NAME}\",
+		\"log_file\": \"\",
+		\"source_directory\": \"\",
+		\"target_directory\": \"\",
+		\"last_run_timestamp\": \"\",
+		\"last_run_duration\": \"\"
+	}" >"${DRSYNC_CONFIGURATION_FILE}"
+}
+
+# Create configuration file if it does not exist or empty file
+if [[ ! -f "${DRSYNC_CONFIGURATION_FILE}" ]] || [[ ! -s "${DRSYNC_CONFIGURATION_FILE}" ]]; then
+	print_info "Creating configuration file"
+	print_info "%s" "${DRSYNC_CONFIGURATION_FILE}"
+	TIMESTAMP="$( date +"%Y-%m-%dT%H:%M:%SZ%z" )"
+	jq -n ". += { \"timestamp\" : \"${TIMESTAMP}\" }" | jq ".backups += []" >"${DRSYNC_CONFIGURATION_FILE}"
+fi
+
+write_json_schema
+write_bash_completion
+
+BACKUP_NAME=""
+BACKUP_LOG_FILE=""
+BACKUP_SOURCE_DIRECTORY=""
+BACKUP_TARGET_DIRECTORY=""
+BACKUP_LAST_RUN_TIMESTAMP=""
+BACKYP_LAST_RUN_DURATION=""
+
+function print_backup_parameters(){
+	printf "%s BACKUP_NAME               : %s\n" "${SYMBOL_ANGLE_BRACKET_POINTING_RIGHT}" "${BACKUP_NAME}"
+	printf "%s BACKUP_LOG_FILE           : %s\n" "${SYMBOL_ANGLE_BRACKET_POINTING_RIGHT}" "${BACKUP_LOG_FILE}"
+	printf "%s BACKUP_SOURCE_DIRECTORY   : %s\n" "${SYMBOL_ANGLE_BRACKET_POINTING_RIGHT}" "${BACKUP_SOURCE_DIRECTORY}"
+	printf "%s BACKUP_TARGET_DIRECTORY   : %s\n" "${SYMBOL_ANGLE_BRACKET_POINTING_RIGHT}" "${BACKUP_TARGET_DIRECTORY}"
+	printf "%s BACKUP_LAST_RUN_TIMESTAMP : %s\n" "${SYMBOL_ANGLE_BRACKET_POINTING_RIGHT}" "${BACKUP_LAST_RUN_TIMESTAMP}"
+	printf "%s BACKUP_LAST_RUN_DURATION  : %s\n" "${SYMBOL_ANGLE_BRACKET_POINTING_RIGHT}" "${BACKUP_LAST_RUN_DURATION}"
+}
+
+OPTION_LIST_BACKUPS="false"
+OPTION_ADD_BACKUP="false"
+OPTION_EDIT_CONFIGURATION_FILE="false"
+OPTION_RUN_BACKUP="false"
+
+# Silent mode reporting if the optstring starts with a colon, i.e. no 
+# message for missing or invalid arguments.
+while getopts ":hl:a:eb:" ARG; do
+	case "${ARG}" in
+		h)
+			print_usage
+			exit 0
+			;;
+		l)
+			OPTION_LIST_BACKUPS="true"
+			BACKUP_NAME="${OPTARG}"
+			;;
+		a)
+			OPTION_ADD_BACKUP="true"
+			BACKUP_NAME="${OPTARG}"
+			;;
+		e)
+			OPTION_EDIT_CONFIGURATION_FILE="true"
+			;;
+		b)
+			OPTION_RUN_BACKUP="true"
+			BACKUP_NAME="${OPTARG}"
+			;;
+		?)
+			# Allow option `-l` with no argument
+			if [[ "${OPTARG}" == "l" ]]; then
+				OPTION_LIST_BACKUPS="true"
+			else
+				print_usage
+				exit 1
+			fi
+			;;
+	esac
+done
+shift $((OPTIND-1))
+
+# If no options and no arguments then there is nothing to do
+# Use this case as reset for JSON schema and bash completion and exit with no fuss
+if ! ${OPTION_LIST_BACKUPS} && ! ${OPTION_ADD_BACKUP} && ! ${OPTION_EDIT_CONFIGURATION_FILE} && ! ${OPTION_RUN_BACKUP} && [[ "${#}" -eq 0 ]]; then
+	printf "Aloha!\nUse option -h for help.\n"
+	write_json_schema "true"
+	write_bash_completion "true"
+	exit 0
+fi
+
+# Do not accept arguments if options are specified
+if ${OPTION_LIST_BACKUPS} || ${OPTION_ADD_BACKUP} || ${OPTION_EDIT_CONFIGURATION_FILE} || ${OPTION_RUN_BACKUP}; then
+	if [[ "${#}" -ne 0 ]]; then
+		print_usage
+		exit 1
+	fi
+fi
+
+# OPTION_LIST_BACKUPS cannot be combined with another option
+if ${OPTION_LIST_BACKUPS} && ( ${OPTION_ADD_BACKUP} || ${OPTION_EDIT_CONFIGURATION_FILE} || ${OPTION_RUN_BACKUP} ); then
+	print_error "-l cannot be combined with another option\n"
+	print_usage
+	exit 1
+fi
+
+# OPTION_ADD_BACKUP cannot be combined with another option except OPTION_EDIT_CONFIGURATION_FILE
+if ${OPTION_ADD_BACKUP} && ( ${OPTION_LIST_BACKUPS} || ${OPTION_RUN_BACKUP} ); then
+	print_error "-a cannot be combined with another option except -e\n"
+	print_usage
+	exit 1
+fi
+
+# OPTION_RUN_BACKUP cannot be combined with another option
+if ${OPTION_RUN_BACKUP} && ( ${OPTION_LIST_BACKUPS} || ${OPTION_ADD_BACKUP} || ${OPTION_EDIT_CONFIGURATION_FILE} ); then
+	print_error "-b cannot be combined with another option\n"
+	print_usage
+	exit 1
+fi
+
+if ${OPTION_LIST_BACKUPS}; then
+	if [[ -z "${BACKUP_NAME}" ]]; then
+		list_backups
+		exit 0
+	else
+		retrieve_backup
+		print_backup_parameters
+		exit 0
+	fi
+fi
+
+if ${OPTION_ADD_BACKUP} || ${OPTION_EDIT_CONFIGURATION_FILE}; then
+	if ${OPTION_ADD_BACKUP}; then
+		if [[ -z "${BACKUP_NAME}" ]]; then
+			print_usage
+			exit 1
+		fi
+		add_backup
+	fi
+	if ${OPTION_EDIT_CONFIGURATION_FILE}; then
+		edit_configuration_file
+	fi
+	exit 0
+fi
+
+###################################
+# Below we expect to run a backup
+###################################
+
+if ${OPTION_RUN_BACKUP}; then
+	if [[ -z "${BACKUP_NAME}" ]]; then
+		print_usage
+		exit 1
+	fi
+	retrieve_backup "${BACKUP_NAME}"
+	if [[ -z "${BACKUP_SOURCE_DIRECTORY}" ]]; then
+		print_error "Backup [%s] has no source directory" "${BACKUP_NAME}"
+		exit 1
+	fi
+	if [[ -z "${BACKUP_TARGET_DIRECTORY}" ]]; then
+		print_error "Backup [%s] has no target directory" "${BACKUP_NAME}"
+		exit 1
+	fi
+	print_backup_parameters
+else
+	# Run ad-hoc rsync command
+	
+	# Check for wrong number of arguments
+	if [[ "${#}" -gt 3 ]]; then
+		print_error "Wrong number of arguments!"
+		print_usage
+		exit 1
+	fi
+	
+	BACKUP_SOURCE_DIRECTORY="${1}"
+	BACKUP_TARGET_DIRECTORY="${2}"
+	BACKUP_LOG_FILE="${3}"
+	if [[ -z "${BACKUP_SOURCE_DIRECTORY}" ]] || [[ -z "${BACKUP_TARGET_DIRECTORY}" ]]; then
+		print_usage
+		exit 1
+	fi
+	printf "%s Source: %s\n" "${SYMBOL_ANGLE_BRACKET_POINTING_RIGHT}" "${BACKUP_SOURCE_DIRECTORY}"
+	printf "%s Target: %s\n" "${SYMBOL_ANGLE_BRACKET_POINTING_RIGHT}" "${BACKUP_TARGET_DIRECTORY}"
+	if [[ ! -z "${BACKUP_LOG_FILE}" ]]; then
+		printf "%s Log file: %s\n" "${SYMBOL_ANGLE_BRACKET_POINTING_RIGHT}" "${BACKUP_LOG_FILE}"
+	fi
+fi
+
+if [[ "$(yes_no_dialog "Continue?")" != "yes" ]]; then
+	exit 0
+fi
+
+BACKUP_START_IN_SECONDS="$( date +%s )"
+LAST_RUN_TIMESTAMP="$( date +"%Y-%m-%dT%H:%M:%SZ%z" )"
+DRY_RUN="false"
+
+# Retrieve RSYNC_PARAMETER_LOG_FILE
+RSYNC_PARAMETER_LOG_FILE=""
+if [[ ${BACKUP_LOG_FILE} ]]; then
+	RSYNC_PARAMETER_LOG_FILE="--log-file=\"${BACKUP_LOG_FILE}\""
+	touch "${BACKUP_LOG_FILE}"
+fi
+
+# rsync parameters are:
+#  -v --verbose
+#  -h --human-readable
+#  -a --archive
+#  -z --compress: compress files during transfer.
+#  -d --delete: delete all files in destination that are not in the source.
+#  --log-file=<LOG_FILE>
+RSYNC_RETURN_CODE=""
+RSYNC_COMMAND="rsync --info=progress2 --info=name0 --verbose --human-readable --archive --compress --delete ${RSYNC_PARAMETER_LOG_FILE} \"${BACKUP_SOURCE_DIRECTORY}\" \"${BACKUP_TARGET_DIRECTORY}\""
+if ${DRY_RUN}; then
+	printf "%s\n" "${RSYNC_COMMAND}"
+else
+	eval "${RSYNC_COMMAND}"
+	RSYNC_RETURN_CODE="${?}"
+fi
+
+# Update configuration file with last_run_timestamp and last_run_duration
+if [[ "${BACKUP_NAME}" ]] && [[ "${RSYNC_RETURN_CODE}" == 0 ]]; then
+	BACKUP_END_IN_SECONDS="$( date +%s )"
+	BACKUP_DURATION_IN_SECONDS="$(( ${BACKUP_END_IN_SECONDS} - ${BACKUP_START_IN_SECONDS} ))"
+	BACKUP_DURATION="$( date -d@"${BACKUP_DURATION_IN_SECONDS}" -u +%H:%M:%S )"
+	TIMESTAMP="$( date +"%Y-%m-%dT%H:%M:%SZ%z" )"
+	DRSYNC_CONFIGURATION_DATA="$( cat "${DRSYNC_CONFIGURATION_FILE}" )"
+	echo "${DRSYNC_CONFIGURATION_DATA}" \
+		| jq ".\"timestamp\" = \"${TIMESTAMP}\"" \
+		| jq "(.backups[] | select(.name=\"${BACKUP_NAME}\") | .last_run_timestamp) |= \"${LAST_RUN_TIMESTAMP}\"" \
+		| jq "(.backups[] | select(.name=\"${BACKUP_NAME}\") | .last_run_duration)  |= \"${BACKUP_DURATION}\"" >"${DRSYNC_CONFIGURATION_FILE}"
+fi
